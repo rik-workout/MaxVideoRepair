@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paste into the SignPath project. Only the programs built from this repository are signed.
+     ffmpeg.exe is an upstream program: it stays in the archive unchanged and unsigned. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="MaxVideoRepair.exe" product-name="Max Video Repair" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="maxvideorepair-cli.exe" product-name="Max Video Repair" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

@@ -1,0 +1,29 @@
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     MR_VERSION_MAJOR,MR_VERSION_MINOR,MR_VERSION_PATCH,0
+PRODUCTVERSION  MR_VERSION_MAJOR,MR_VERSION_MINOR,MR_VERSION_PATCH,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", MR_AUTHOR
+            VALUE "FileDescription", "Max Video Repair"
+            VALUE "FileVersion", MR_VERSION_STRING
+            VALUE "LegalCopyright", MR_COPYRIGHT
+            VALUE "ProductName", "Max Video Repair"
+            VALUE "ProductVersion", MR_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,15 @@
+name: Idea or request
+description: A new format, a device that does not work yet, or anything that would make the program better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful?
+      description: The situation you ran into helps more than a ready solution.

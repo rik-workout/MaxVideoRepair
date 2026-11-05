@@ -1,0 +1,36 @@
+name: Problem report
+description: Something went wrong with the program or with a repair.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The **Report a problem** button in the program fills in most of this form.
+        This page is public. Please do not attach private videos or anything else you would not want to publish.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what did you get instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in the program under the information button.
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Technical details
+      description: Filled in by the program. You can edit or remove anything here before sending.
+      render: text
+  - type: input
+    id: source
+    attributes:
+      label: Recording device or program
+      description: The camera, phone or recording program that made the video, if you know it.
+      placeholder: OBS 32, iPhone 15, GoPro HERO12...

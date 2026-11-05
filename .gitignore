@@ -1,0 +1,20 @@
+# Builds and finished programs: published through GitHub Releases, not in the repository
+/build/
+/bin/
+
+# Compiler and tools (1.2 GB), downloaded separately
+/.tools/
+
+# Working and personal files: run logs, samples, repaired videos
+/_work/
+/Восстановленные/
+/Repaired/
+/devlog.jsonl
+/docs/preview/
+
+# IDE settings with local paths
+/.idea/
+*.user
+
+__pycache__/
+*.pyc

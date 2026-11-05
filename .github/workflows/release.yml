@@ -1,0 +1,129 @@
+name: Release
+
+# A tag such as v1.0.0 builds everything from source and creates a draft release.
+# Signing starts once the SIGNPATH_* repository variables and the SIGNPATH_API_TOKEN secret exist.
+# Until then the same workflow produces an unsigned release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read version and compare it with the tag
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^#define MR_VERSION_STRING "([^"]+)".*/\1/p' src/version.h | tr -d '\r')
+          if [ -z "$version" ]; then echo "version not found in src/version.h"; exit 1; fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in src/version.h"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download compiler and build tools
+        shell: powershell
+        run: .\tools\fetch-tools.ps1
+
+      - name: Build reduced ffmpeg
+        shell: bash
+        run: |
+          tools/build-ffmpeg.sh "$(cygpath -u "$RUNNER_TEMP")/ffmpeg-work" "$(cygpath -u "$RUNNER_TEMP")/ffmpeg-out"
+          mkdir -p .tools/ffmpeg
+          cp "$(cygpath -u "$RUNNER_TEMP")/ffmpeg-out/ffmpeg.exe" .tools/ffmpeg/ffmpeg.exe
+
+      - name: Build Max Video Repair
+        shell: cmd
+        run: call .\build.cmd
+
+      - name: Check that the programs start
+        shell: bash
+        run: |
+          # maxvideorepair-cli prints its usage and exits with code 2 when run without arguments.
+          code=0; build/release/maxvideorepair-cli.exe > usage.txt || code=$?
+          test "$code" = 2
+          grep -q maxvideorepair-cli usage.txt
+          .tools/ffmpeg/ffmpeg.exe -hide_banner -version
+
+      - name: Collect release files
+        shell: powershell
+        run: .\tools\package.ps1 -Ffmpeg "$env:RUNNER_TEMP\ffmpeg-out" -Out dist
+
+      - name: Upload unsigned archive
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: MaxVideoRepair-${{ steps.version.outputs.version }}-unsigned
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Keep ffmpeg source for the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ffmpeg-source
+          path: ${{ runner.temp }}/ffmpeg-out/ffmpeg-*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write
+      actions: read
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the unsigned archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: MaxVideoRepair-${{ needs.build.outputs.version }}-unsigned
+          path: package
+
+      - name: Sign with SignPath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          # Every release is approved by hand in SignPath. GitHub stops a job after 6 hours,
+          # so approve within about 5.5 hours or run the workflow again from the tag.
+          wait-for-completion-timeout-in-seconds: 20000
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(needs.build.outputs.version) }}
+
+      - name: Download ffmpeg source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ffmpeg-source
+          path: assets
+
+      - name: Create draft release
+        shell: bash
+        run: |
+          source=package
+          if [ -d signed ]; then source=signed; fi
+          mkdir -p assets
+          (cd "$source" && 7z a -tzip "../assets/MaxVideoRepair-$VERSION-win64.zip" . > /dev/null)
+          (cd assets && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --draft --title "Max Video Repair $VERSION" --generate-notes

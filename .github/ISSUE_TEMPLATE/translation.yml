@@ -1,0 +1,17 @@
+name: Translation
+description: A wrong or awkward phrase, or a new language.
+labels: [translation]
+body:
+  - type: input
+    id: language
+    attributes:
+      label: Language
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What should change?
+      description: Quote the current text and suggest yours. For a new language, see CONTRIBUTING.md.
+    validations:
+      required: true

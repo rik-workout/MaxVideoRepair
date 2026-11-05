@@ -1,0 +1,48 @@
+name: CI
+
+# Every push and pull request: the program builds, the translations are complete,
+# the console version starts, and the whole update path works against a local test server.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check translations
+        shell: bash
+        run: python tests/check_translations.py
+
+      - name: Download compiler and build tools
+        shell: powershell
+        run: .\tools\fetch-tools.ps1
+
+      - name: Build
+        shell: cmd
+        run: call .\build.cmd
+
+      - name: Check that the program starts
+        shell: bash
+        run: |
+          # maxvideorepair-cli prints its usage and exits with code 2 when run without arguments.
+          code=0; build/release/maxvideorepair-cli.exe > usage.txt || code=$?
+          test "$code" = 2
+          grep -q maxvideorepair-cli usage.txt
+
+      - name: Build with test hooks
+        shell: cmd
+        run: call .\build.cmd test
+
+      - name: Check the update path
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/update_test.py

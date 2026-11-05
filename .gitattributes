@@ -1,0 +1,13 @@
+# Text files use LF in the repository and in checkouts, whatever the machine.
+* text=auto eol=lf
+
+# cmd.exe needs CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.ico binary
+*.png binary
+
+# Keeps the language statistics of the repository about the project itself.
+third_party/** linguist-vendored
+src/core/aac_tables.h linguist-generated
