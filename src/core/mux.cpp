@@ -65,14 +65,15 @@ std::vector<i64> computePoc(const ScanResult& scan, const VideoConfig& cfg) {
     }
     const i64 maxLsb = i64(1) << cfg.log2MaxPocLsb;
     i64 prevMsb = 0, prevLsb = 0;
-    i64 base = 0;
-    i64 periodMax = -1;
+    // The counter restarts at every keyframe that resets it. Frames that follow such a keyframe may still be shown before it
+    // (a negative counter: GoPro writes three of them after each keyframe), but always after all frames of the previous period.
+    // So each period is shifted so that its earliest frame comes right after the latest frame of the previous one.
+    std::vector<size_t> periodStart;
     for (size_t i = 0; i < v.size(); ++i) {
-        if (v[i].idr) {
+        if (v[i].idr || i == 0) {
             prevMsb = 0;
             prevLsb = 0;
-            base = periodMax + 1;  // frames after a keyframe are shown after all the previous ones
-            periodMax = base - 1;
+            periodStart.push_back(i);
         }
         i64 lsb = v[i].pocLsb;
         i64 msb = prevMsb;
@@ -80,13 +81,21 @@ std::vector<i64> computePoc(const ScanResult& scan, const VideoConfig& cfg) {
             if (lsb < prevLsb && prevLsb - lsb >= maxLsb / 2) msb = prevMsb + maxLsb;
             else if (lsb > prevLsb && lsb - prevLsb > maxLsb / 2) msb = prevMsb - maxLsb;
         }
-        i64 full = msb + lsb + base;
-        poc[i] = full;
-        periodMax = std::max(periodMax, full);
+        poc[i] = msb + lsb;
         bool tracksPrev = cfg.codec == VideoCodec::H264 ? v[i].refPic : (v[i].temporalId == 0 && v[i].refPic);
         if (tracksPrev) {
             prevMsb = msb;
             prevLsb = lsb;
+        }
+    }
+    i64 previousMax = -1;
+    for (size_t p = 0; p < periodStart.size(); ++p) {
+        const size_t from = periodStart[p], to = p + 1 < periodStart.size() ? periodStart[p + 1] : v.size();
+        const i64 low = *std::min_element(poc.begin() + std::ptrdiff_t(from), poc.begin() + std::ptrdiff_t(to));
+        const i64 shift = p == 0 ? 0 : previousMax + 1 - low;
+        for (size_t i = from; i < to; ++i) {
+            poc[i] += shift;
+            previousMax = std::max(previousMax, poc[i]);
         }
     }
     return poc;
@@ -317,56 +326,104 @@ TimelineResult computeTimeline(const ScanResult& scan, const TrackInfo& rv, cons
     tl.dts.assign(n + 1, 0);
     if (n == 0) return tl;
 
-    const double refFps = rv.firstDelta && rv.timescale ? double(rv.timescale) / rv.firstDelta : 30.0;
+    const double refFps = rv.mainDelta && rv.timescale ? double(rv.timescale) / rv.mainDelta : 30.0;
     const double refMeanFps = rv.seconds() > 0 && rv.sampleCount ? rv.sampleCount / rv.seconds() : refFps;
+    // A few dropped frames in the sample are fine, but over a long recording an even step would drift away from the sound.
+    const double expectedDrift = std::fabs(refMeanFps - refFps) / refFps * (double(n) / refFps);
+    const bool steadySample = rv.evenRate() && expectedDrift < 0.2;
 
     // The clock: only formats where every audio frame lasts the same.
     const bool clockFormat = ra && (ra->audioKind == AudioKind::Aac || ra->audioKind == AudioKind::Ac3 || ra->audioKind == AudioKind::Eac3 ||
                                     ra->audioKind == AudioKind::Opus || ra->audioKind == AudioKind::Alac || ra->audioKind == AudioKind::Flac);
-    const bool hasClock = clockFormat && !scan.audio.empty() && ra->timescale && ra->firstDelta;
+    const bool hasClock = clockFormat && !scan.audio.empty() && ra->timescale && ra->audioStep();
     double audioTotal = 0;
-    if (hasClock) audioTotal = double(scan.audio.size()) * ra->firstDelta / ra->timescale;
+    if (hasClock) audioTotal = double(scan.audio.size()) * ra->audioStep() / ra->timescale;
 
-    const double audioDur = hasClock ? double(ra->firstDelta) / ra->timescale : 0.0;
+    const double audioDur = hasClock ? double(ra->audioStep()) / ra->timescale : 0.0;
 
     // The true frame rate: a median over stretches of about 5 seconds of audio.
     // The median ignores both audio gaps and the constant offset at which audio sits in the file relative to frames.
-    double localFps = 0;
+    double localFps = 0, measuredFps = 0;
     if (hasClock) {
-        std::vector<double> rates;
-        const u32 window = std::max<u32>(1, u32(5.0 / audioDur));
-        size_t start = 0;
-        while (start < n && scan.video[start].audioBefore == 0) ++start;
-        for (size_t i = start + 1; i < n; ++i) {
-            const u32 da = scan.video[i].audioBefore - scan.video[start].audioBefore;
-            if (da >= window) {
-                rates.push_back(double(i - start) / (da * audioDur));
-                start = i;
-            }
-        }
-        if (!rates.empty()) {
-            std::nth_element(rates.begin(), rates.begin() + std::ptrdiff_t(rates.size() / 2), rates.end());
-            localFps = rates[rates.size() / 2];
-        } else if (audioTotal > 0) {
-            localFps = double(n) / audioTotal;
-        }
+        std::vector<u32> before;
+        before.reserve(n);
+        for (const auto& v : scan.video) before.push_back(v.audioBefore);
+        measuredFps = interleaveRate(before, audioDur);
+        localFps = measuredFps > 0 ? measuredFps : audioTotal > 0 ? double(n) / audioTotal : 0;
     }
     if (localFps <= 0) localFps = refMeanFps;
 
     // Constant rate: if the sample has an even rate and the audio confirms it, an even step is used.
     bool useCfr = !hasClock;
-    if (hasClock && rv.cfr() && rv.firstDelta && std::fabs(localFps - refFps) / refFps < 0.01) useCfr = true;
+    if (hasClock && steadySample) {
+        useCfr = std::fabs(localFps - refFps) / refFps < 0.01;
+        if (!useCfr) {
+            // Over a short recording the windows above are too rough: audio comes in portions, so the rate is known only to about two portions.
+            // The whole recording is compared with that accuracy, but never so loosely that 30 frames per second could pass for 25.
+            // Writers often keep audio ahead of the frames by a constant lead: frames and audio between the first and the last frame give the true
+            // rate while the lead lasts, as in a cut recording, and the totals give it once the lead is used up at a normal end. The truth lies between them.
+            size_t first = 0;
+            while (first < n && scan.video[first].audioBefore == 0) ++first;
+            u32 portions = 0;
+            for (size_t i = first + 1; i < n; ++i) portions += scan.video[i].audioBefore != scan.video[i - 1].audioBefore ? 1 : 0;
+            const u32 audioFrames = first + 1 < n ? scan.video[n - 1].audioBefore - scan.video[first].audioBefore : 0;
+            if (portions && audioFrames) {
+                const double between = double(n - 1 - first) / (audioFrames * audioDur);
+                const double totals = double(n) / audioTotal;
+                const double tolerance = std::min(0.15, std::max(0.01, 2.0 / portions));
+                useCfr = refFps >= std::min(between, totals) * (1.0 - tolerance) && refFps <= std::max(between, totals) * (1.0 + tolerance);
+            }
+        }
+        // An even sample does not make this recording even: with fewer frames than the rate promises, an even step would drift away from the sound.
+        // The middle of the recording is measured from one portion border to another, where neither the lead nor a cut gets in the way.
+        if (useCfr && n >= 100) {
+            size_t from = n / 10, to = n - n / 10;
+            while (from < to && scan.video[from].audioBefore == scan.video[from - 1].audioBefore) ++from;
+            while (to > from && scan.video[to].audioBefore == scan.video[to - 1].audioBefore) --to;
+            const u32 middleAudio = to > from ? scan.video[to].audioBefore - scan.video[from].audioBefore : 0;
+            if (middleAudio) {
+                const double middleFps = double(to - from) / (middleAudio * audioDur);
+                if ((refFps - middleFps) / refFps * (double(n) / refFps) > 0.3) useCfr = false;
+            }
+        }
+    }
+
+    // A sample whose intervals jitter while every second holds the same number of frames (phones stamp frames by the clock).
+    // If this recording interleaves sound and frames like the sample, it runs at the sample's rate. Some devices write sound
+    // further and further ahead of the frames, in the sample too: following the sound would then move the picture away from it.
+    // A recording with fewer frames than the sample shows it in the sound, and the drift that a constant step would give is limited.
+    // Only for a recording without damage in the middle: frames lost in a hole would move every later frame of an even step,
+    // while the sound places them right.
+    bool likeSample = false;
+    if (hasClock && !useCfr && !steadySample && rv.steadyFps > 0 && rv.interleaveFps > 0 && measuredFps > 0 && scan.skippedBytes == 0 &&
+        scan.damagedAudioGaps == 0) {
+        // Sound comes in portions of about a second, so over a short recording the measure is rough: a few hundredths either way.
+        const double apart = std::fabs(measuredFps - rv.interleaveFps) / rv.interleaveFps;
+        likeSample = apart < 0.05 && apart * (double(n) / rv.steadyFps) < 0.5;
+        useCfr = likeSample;
+    }
 
     if (useCfr) {
-        double frameTicks = rv.cfr() && rv.firstDelta ? double(rv.firstDelta) : double(ts) / refMeanFps;
+        double frameTicks = likeSample ? double(ts) / rv.steadyFps : steadySample ? double(rv.mainDelta) : double(ts) / refMeanFps;
         for (size_t i = 0; i <= n; ++i) tl.dts[i] = u64(std::llround(double(i) * frameTicks));
+        if (likeSample && !rv.startDeltas.empty() && n > rv.startDeltas.size() * 2) {
+            // The camera starts at its own rate, as in the sample; the even step follows.
+            const size_t s = rv.startDeltas.size();
+            u64 t = 0;
+            for (size_t i = 0; i < s; ++i) {
+                tl.dts[i] = t;
+                t += rv.startDeltas[i];
+            }
+            for (size_t i = s; i <= n; ++i) tl.dts[i] = t + u64(std::llround(double(i - s) * frameTicks));
+        }
         tl.constantRate = true;
         tl.fps = double(ts) / frameTicks;
 
         // Audio gaps: frames kept coming evenly, but no audio was written at that moment. If they are not preserved,
         // the audio gets further ahead of the picture after every gap.
         if (hasClock) {
-            const double frameSec = frameTicks / ts;
+            // Gaps are measured by the sound: where the sound runs apart from the frames even in the sample, by the sample's measure.
+            const double frameSec = likeSample ? 1.0 / rv.interleaveFps : frameTicks / ts;
             // The usual length of a run of frames between audio chunks. The longest cannot be used: an audio gap is exactly the longest run.
             std::vector<u32> runs;
             u32 run = 1;
@@ -550,7 +607,7 @@ BuildResult buildMovie(const BuildParams& p, const TaskControl* ctl) {
         at.isVideo = false;
         at.ref = p.refAudio;
         at.timescale = p.refAudio->timescale ? p.refAudio->timescale : 48000;
-        u32 delta = p.refAudio->firstDelta ? p.refAudio->firstDelta : 1024;
+        u32 delta = p.refAudio->audioStep() ? p.refAudio->audioStep() : 1024;
         if (p.refAudio->audioKind == AudioKind::Pcm) {
             // For uncompressed audio the duration of a block depends on its size.
             u32 unit = p.refAudio->pcmBytesPerFrame ? p.refAudio->pcmBytesPerFrame : 4;
@@ -562,9 +619,14 @@ BuildResult buildMovie(const BuildParams& p, const TaskControl* ctl) {
             }
         } else {
             // An audio gap is written as a longer previous frame: recording programs do the same.
+            // A phone that starts the sound a little after the picture writes its first frame longer (0.17 s, 0.37 s instead of 0.02):
+            // the same device starts the same way, so the repaired sound gets the sample's delay. Only that one frame, never the step.
+            std::vector<std::pair<u32, u32>> gaps = tl.audioGaps;
+            const u32 first = p.refAudio->firstDelta;
+            if (first > delta + delta / 8 && first < delta * 64 && (gaps.empty() || gaps.front().first > 1)) gaps.insert(gaps.begin(), {1u, first - delta});
             u32 from_idx = 0;
             const u32 total = u32(scan.audio.size());
-            for (const auto& gap : tl.audioGaps) {
+            for (const auto& gap : gaps) {
                 if (gap.first == 0 || gap.first >= total || gap.first <= from_idx) continue;
                 if (gap.first - 1 > from_idx) at.stts.emplace_back(gap.first - 1 - from_idx, delta);
                 at.stts.emplace_back(1u, delta + gap.second);

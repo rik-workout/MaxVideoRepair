@@ -33,6 +33,8 @@ public:
         vp9_.height = v_.height;
         if (v_.codec == VideoCodec::Av1 && !v_.av1ConfigObus.empty()) parseAv1Seq(v_.av1ConfigObus.data(), v_.av1ConfigObus.size(), av1Seq_);
         if (audioKind_ == AudioKind::Aac && p.audio->aac.channels == 2) aacFirstMask_ = true;
+        // Quiet uncompressed audio can read like metadata items, so there they are looked for only when the sample has such a track.
+        metadataItems_ = p.sampleHasMetadata || (audioKind_ != AudioKind::Pcm && audioKind_ != AudioKind::Opaque);
     }
 
     ScanResult run();
@@ -233,15 +235,16 @@ private:
     }
 
     // A container box in the middle of data. Only the mdat header is stepped over: there are frames inside it again.
+    // iPhones and iPads leave a spare index in the data while recording: hoov describes the tracks, the moof boxes after it list the frames.
     bool structuralBoxAt(u64 pos, u64& skip) {
         size_t got = 0;
         const u8* d = f_.at(pos, 16, &got);
         if (!d || got < 8) return false;
         const u32 type = rd32(d + 4);
         constexpr u32 kMoof = 0x6D6F6F66, kMdat = 0x6D646174, kFree = 0x66726565, kSkip = 0x736B6970, kWide = 0x77696465,
-                      kMoov = 0x6D6F6F76, kSidx = 0x73696478, kStyp = 0x73747970, kMfra = 0x6D667261;
+                      kMoov = 0x6D6F6F76, kSidx = 0x73696478, kStyp = 0x73747970, kMfra = 0x6D667261, kHoov = 0x686F6F76;
         if (type != kMoof && type != kMdat && type != kFree && type != kSkip && type != kWide && type != kMoov &&
-            type != kSidx && type != kStyp && type != kMfra) {
+            type != kSidx && type != kStyp && type != kMfra && type != kHoov) {
             return false;
         }
         u64 size = rd32(d);
@@ -262,6 +265,154 @@ private:
         if (pos + size > p_.end || size > (u64(1) << 31)) return false;
         skip = size;
         return true;
+    }
+
+    // Timed metadata: iPhones and iPads write it between the portions of frames. It is a row of items, each a size and a key number.
+    // Compressed video never contains this: inside a slice three zero bytes in a row are forbidden, and a block starting with zeros is not a valid unit.
+    // Returns how many bytes the row takes.
+    u64 metadataAt(u64 pos) {
+        if (!metadataItems_) return 0;
+        constexpr u32 kMaxItem = 1024 * 1024, kMaxKey = 4096;
+        constexpr u64 kMaxRow = 64 * 1024 * 1024;
+        u64 p = pos;
+        while (p + 8 <= p_.end && p - pos < kMaxRow) {
+            size_t got = 0;
+            const u8* d = f_.at(p, 8, &got);
+            if (!d || got < 8) break;
+            const u32 size = rd32(d), key = rd32(d + 4);
+            if (size < 8 || size > kMaxItem || key > kMaxKey || (key == 0 && size != 8) || p + size > p_.end) break;
+            p += size;
+        }
+        return p - pos;
+    }
+
+    // GoPro writes a 16-byte header before every frame, audio frame and time code: "GP", the kind, a sub-kind,
+    // the length of what follows, its duration and four zero bytes. These headers make the camera's metadata track.
+    u64 goproHeaderAt(u64 pos) {
+        if (!p_.goproHeaders || pos + 16 > p_.end) return 0;
+        size_t got = 0;
+        const u8* d = f_.at(pos, 16, &got);
+        if (!d || got < 16 || d[0] != 'G' || d[1] != 'P' || d[2] > 15 || d[3] > 15 || rd32(d + 12) != 0) return 0;
+        const u32 size = rd32(d + 4);
+        if (!size || size > 64 * 1024 * 1024) return 0;
+        // Kind 5 is the time code: its 4 bytes belong to no frame and go with the header.
+        return d[2] == 5 && size == 4 && pos + 20 <= p_.end ? 20 : 16;
+    }
+
+    // A run of equal metadata blocks that start like the sample's (Sony writes twelve 1024-byte blocks before each portion of frames).
+    // Returns how many bytes the run takes.
+    u64 metaBlocksAt(u64 pos) {
+        if (!p_.metaBlockSize || !p_.metaPrefix || p_.metaPrefix->empty()) return 0;
+        const Bytes& pre = *p_.metaPrefix;
+        u64 p = pos;
+        while (p + p_.metaBlockSize <= p_.end) {
+            size_t got = 0;
+            const u8* d = f_.at(p, pre.size(), &got);
+            if (!d || got < pre.size() || memcmp(d, pre.data(), pre.size()) != 0) break;
+            p += p_.metaBlockSize;
+        }
+        return p - pos;
+    }
+
+    // DJI writes flight data and debug records as protocol buffers before each frame: a row of fields, each a tag of the
+    // "length follows" kind and a length. A frame length starts with a zero byte, while a tag never does. The row must end where
+    // something real starts: a frame, an audio frame or the end of the data. Returns how many bytes the row takes.
+    u64 protobufRunAt(u64 pos) {
+        if (!p_.protobufMeta) return 0;
+        u64 p = pos;
+        int fields = 0;
+        while (p + 2 <= p_.end && fields < 4096) {
+            size_t got = 0;
+            const u8* d = f_.at(p, 6, &got);
+            if (!d || got < 2) break;
+            const u8 tag = d[0];
+            if ((tag & 7) != 2 || (tag >> 3) == 0 || (tag & 0x80)) break;
+            u64 len = 0;
+            size_t i = 1;
+            bool whole = false;
+            for (int shift = 0; i < got && shift < 35; shift += 7) {
+                const u8 b = d[i++];
+                len |= u64(b & 0x7F) << shift;
+                if (!(b & 0x80)) {
+                    whole = true;
+                    break;
+                }
+            }
+            if (!whole || len > 16 * 1024 * 1024 || p + i + len > p_.end) break;
+            p += i + len;
+            ++fields;
+        }
+        if (!fields) return 0;
+        u64 l = 0;
+        NalInfo ni;
+        if (p + 16 >= p_.end || nalAt(p, l, ni) || audioAt(p) || cameraBlockAt(p)) return p - pos;
+        return 0;
+    }
+
+    // How many zero bytes start at pos (forward) or end at pos (back), at most max.
+    u64 zeroRun(u64 pos, u64 max, bool back) {
+        if (!max || (back && pos < max)) return 0;
+        size_t got = 0;
+        const u8* d = f_.at(back ? pos - max : pos, size_t(max), &got);
+        if (!d || got < max) return 0;
+        u64 n = 0;
+        if (back) {
+            while (n < max && d[max - 1 - n] == 0) ++n;
+        } else {
+            while (n < max && d[n] == 0) ++n;
+        }
+        return n;
+    }
+
+    // Recorders writing in 4 KB blocks fill the space up to the next border with zeros: after a frame up to the audio, and after
+    // the audio up to the next frame. The filler is not silence: as audio it would add a pause after every frame.
+    void trimAlignFiller(u64& from, u64& len, u64 end) {
+        const u64 a = p_.chunkAlign;
+        const u64 border = (from + a - 1) / a * a;
+        if (border > from && border < from + len && zeroRun(from, border - from, false) == border - from) {
+            len -= border - from;
+            from = border;
+        }
+        // When the sample keeps every portion of audio the same length, that length is exact: quiet samples at the end of a portion are zeros too.
+        if (p_.pcmChunkBytes && from % a == 0 && len >= p_.pcmChunkBytes && len - p_.pcmChunkBytes < a &&
+            zeroRun(from + p_.pcmChunkBytes, len - p_.pcmChunkBytes, false) == len - p_.pcmChunkBytes) {
+            len = p_.pcmChunkBytes;
+            return;
+        }
+        if (end % a == 0) len -= zeroRun(end, std::min<u64>(len, a), true);
+    }
+
+    // Big-endian 4-byte counters, each one more than the one before, ending right at end. At least four in a row are needed:
+    // audio does not count like this. Returns their length in bytes.
+    u64 counterRunBefore(u64 from, u64 end) {
+        constexpr u64 kMaxRun = 64 * 1024;
+        if (end < from + 16) return 0;
+        const u64 start = end - std::min(end - from, kMaxRun) / 4 * 4;
+        size_t got = 0;
+        const u8* d = f_.at(start, size_t(end - start), &got);
+        if (!d || got < end - start) return 0;
+        const size_t n = size_t(end - start) / 4;
+        size_t k = 1;
+        const u32 last = rd32(d + (n - 1) * 4);
+        while (k < n && last >= k && rd32(d + (n - 1 - k) * 4) == last - u32(k)) ++k;
+        return k >= 4 ? u64(k) * 4 : 0;
+    }
+
+    // Canon camcorders put a "repi" block before each portion of frames or audio: the sizes of the frames that follow,
+    // to help a repair. "repi", 0x83 and a 3-byte length of the whole block.
+    u64 canonRepiAt(u64 pos) {
+        if (pos + 16 > p_.end) return 0;
+        size_t got = 0;
+        const u8* d = f_.at(pos, 8, &got);
+        if (!d || got < 8 || memcmp(d, "repi", 4) != 0 || d[4] != 0x83) return 0;
+        const u32 len = rd24(d + 5);
+        return len >= 16 && len <= 1024 * 1024 && pos + len <= p_.end ? len : 0;
+    }
+
+    // Service blocks of cameras that lie between frames and say how long they are.
+    u64 cameraBlockAt(u64 pos) {
+        if (const u64 g = goproHeaderAt(pos)) return g;
+        return canonRepiAt(pos);
     }
 
     // An audio frame at this position; a cache of one position saves repeated parsing.
@@ -363,6 +514,8 @@ private:
         if (nalAt(next, l, ni)) return true;
         u64 box = 0;
         if (structuralBoxAt(next, box)) return true;
+        if (metadataAt(next)) return true;
+        if (cameraBlockAt(next) || metaBlocksAt(next) || protobufRunAt(next)) return true;
         return audioFollows(next);
     }
 
@@ -424,6 +577,22 @@ private:
         return foreign >= 2 && foreign * 10 >= checked;
     }
 
+    // Compressed audio, even of an unknown kind, has no long runs of zeros: such a run is wiped data.
+    bool zeroRunIn(u64 from, u64 len, u64 minRun) {
+        u64 run = 0;
+        for (u64 off = 0; off < len;) {
+            size_t got = 0;
+            const u8* d = f_.at(from + off, size_t(std::min<u64>(len - off, 1 << 20)), &got);
+            if (!d || !got) return false;
+            for (size_t i = 0; i < got; ++i) {
+                run = d[i] ? 0 : run + 1;
+                if (run >= minRun) return true;
+            }
+            off += got;
+        }
+        return false;
+    }
+
     // A false NAL from audio bytes often starts right before a real frame and swallows it.
     // A real frame starts with a service block and a slice: such a pair does not appear inside another frame by itself.
     bool hasFrameStartInside(u64 pos, u64 len) {
@@ -455,6 +624,8 @@ private:
         NalInfo b;
         // A length from random bytes often comes out huge: a real frame is never much larger than those already found.
         if (!r_.video.empty() && len > maxFrameSeen_ * 4 + 64 * 1024) return false;
+        // Before the first frame (a trial in the middle of a file, a search after damage) the sample's frames tell the same.
+        if (r_.video.empty() && p_.video->maxSampleSize && len > u64(p_.video->maxSampleSize) * 8 + 64 * 1024) return false;
         if (nalAt(next, l, b)) return true;
         if (!ni.isVcl) return false;
         size_t got = 0;
@@ -593,6 +764,8 @@ private:
                 u64 l = 0;
                 for (int i = 0; i < lenSize_; ++i) l = (l << 8) | d[i];
                 if (l < 16 || l > biggest * 4 + 4096 || pos + lenSize_ + l <= p_.end) return false;
+                // In a short recording "near the end" is half the file: audio there can read like a cut keyframe.
+                if (looksLikePcm(pos)) return false;
                 NalInfo ni;
                 if (!classifyNal(v_.codec, d + lenSize_, got - size_t(lenSize_), ni) || !ni.isVcl) return false;
                 return sliceContinues(pos, ni);
@@ -625,6 +798,15 @@ private:
         const bool offGrid = audioKind_ == AudioKind::Pcm && (pos - gapFrom_) % pcmUnit_ != 0;
         if (offGrid && (looksLikePcm(pos) || (l1 < 768 && !nalAt(next, l2, b)))) return false;
         if (!nalAt(next, l2, b)) {
+            if (metadataAt(next)) {
+                // The last frame of a portion: nothing but its own header can confirm it.
+                if (!a.isVcl) return false;
+                size_t got = 0;
+                const u8* d = f_.at(pos + lenSize_, 96, &got);
+                SliceHeader sh;
+                if (d) parseSliceHeader(v_, d, got, a, sh);
+                return sh.valid;
+            }
             if (framedAudio_) {
                 size_t al = audioAt(next);
                 if (!al) return false;
@@ -650,6 +832,8 @@ private:
     bool strongNextAt(u64 next) {
         u64 box = 0;
         if (structuralBoxAt(next, box)) return true;
+        if (metadataAt(next)) return true;
+        if (cameraBlockAt(next) || metaBlocksAt(next) || protobufRunAt(next)) return true;
         if (strongVideoAt(next)) return true;
         if (framedAudio_) {
             size_t al = audioAt(next);
@@ -796,9 +980,9 @@ private:
         std::vector<size_t> counts(opusGaps_.size(), 1);
         if (!a.fixedSampleSize && mean >= 1) {
             for (size_t i = 0; i < counts.size(); ++i) counts[i] = std::max<size_t>(1, size_t(double(opusGaps_[i].size) / mean + 0.5));
-            if (vt.cfr() && vt.firstDelta && vt.timescale && a.firstDelta && a.timescale) {
+            if (vt.evenRate() && vt.timescale && a.audioStep() && a.timescale) {
                 // Recordings with an even rate: the packet count grows evenly, only the total offset is unknown. It is what gets fitted.
-                const double perFrame = (double(vt.firstDelta) / vt.timescale) / (double(a.firstDelta) / a.timescale);
+                const double perFrame = (double(vt.mainDelta) / vt.timescale) / (double(a.audioStep()) / a.timescale);
                 double bestCost = 1e300, bestPhase = 0;
                 for (double phase = -8; phase <= 8; phase += 0.05) {
                     double cost = 0;
@@ -950,6 +1134,7 @@ private:
     int av1Hints_[8] = {};
     int av1HintCount_ = 0;
     bool aacFirstMask_ = false;
+    bool metadataItems_ = true;
     u64 maxFrameSeen_ = 0;
     u64 vp9AudioWindow_ = 32 * 1024;
     VideoSample cur_;
@@ -976,6 +1161,32 @@ ScanResult Scanner::run() {
     u64 nextReport = pos;
     r_.lastEnd = p_.start;
 
+    // With 4 KB blocks the pass starts on a border: the data before it is filler, and a trial in the middle of a file would otherwise
+    // start inside a frame and take its bytes for lengths.
+    if (p_.chunkAlign && pos % p_.chunkAlign) {
+        const u64 border = (pos + p_.chunkAlign - 1) / p_.chunkAlign * p_.chunkAlign;
+        if (border < p_.end && (p_.maxFrames || zeroRun(pos, border - pos, false) == border - pos)) {
+            r_.leadBytes += border - pos;
+            pos = border;
+        }
+    }
+
+    // A GoPro starts the data with its firmware record ("GPRO", then the camera's name and settings). Its bytes can read as a frame,
+    // so everything up to the first "GP" header is taken as the lead.
+    if (p_.goproHeaders) {
+        size_t got = 0;
+        const u8* d = f_.at(pos, 4, &got);
+        if (d && got == 4 && memcmp(d, "GPRO", 4) == 0) {
+            for (u64 q = pos + 4; q < std::min(p_.end, pos + 4096); ++q) {
+                if (goproHeaderAt(q)) {
+                    r_.leadBytes += q - pos;
+                    pos = q;
+                    break;
+                }
+            }
+        }
+    }
+
     while (pos + 2 < p_.end) {
         if (p_.maxFrames && r_.video.size() >= p_.maxFrames) break;
         if (pos >= nextReport) {
@@ -995,6 +1206,24 @@ ScanResult Scanner::run() {
             closeFrame();
             r_.recognizedBytes += boxLen;
             pos += boxLen;
+            continue;
+        }
+        if (const u64 metadata = metadataAt(pos)) {
+            closeFrame();
+            r_.recognizedBytes += metadata;
+            pos += metadata;
+            continue;
+        }
+        if (const u64 header = cameraBlockAt(pos)) {
+            closeFrame();
+            r_.recognizedBytes += header;
+            pos += header;
+            continue;
+        }
+        if (const u64 blocks = metaBlocksAt(pos)) {
+            closeFrame();
+            r_.recognizedBytes += blocks;
+            pos += blocks;
             continue;
         }
 
@@ -1023,6 +1252,12 @@ ScanResult Scanner::run() {
                 continue;
             }
         }
+        if (const u64 records = protobufRunAt(pos)) {
+            closeFrame();
+            r_.recognizedBytes += records;
+            pos += records;
+            continue;
+        }
         closeFrame();
 
         // The structure was lost, or this is uncompressed audio: goes to the next solid frame.
@@ -1037,7 +1272,11 @@ ScanResult Scanner::run() {
         while (pos + 16 < p_.end) {
             u64 anyBox = 0;
             if (structuralBoxAt(pos, anyBox)) break;
-            if (strongVideoAt(pos)) break;
+            if (cameraBlockAt(pos)) break;
+            if (metaBlocksAt(pos)) break;
+            // A recorder that gives every frame its own 4 KB block starts frames only on the borders.
+            if ((!p_.alignedFrames || pos % p_.chunkAlign == 0) && strongVideoAt(pos)) break;
+            if (protobufRunAt(pos)) break;
             if (framedAudio_) {
                 size_t al = audioAt(pos);
                 if (al && audioAt(pos + al)) break;
@@ -1064,12 +1303,22 @@ ScanResult Scanner::run() {
             r_.tailBytes += p_.end - pos;
             finishing_ = true;
         }
+        if (audioKind_ == AudioKind::Pcm && pos < p_.end && p_.timecodeCounters) {
+            // Canon ends each portion of audio with the time codes of the coming frames: 4-byte counters that grow by one.
+            // As audio they would be noise, and every later sample would shift.
+            const u64 counters = counterRunBefore(from, pos);
+            gap -= counters;
+            r_.recognizedBytes += counters;
+        }
         if (audioKind_ == AudioKind::Pcm) {
-            if (gap >= 64 * 1024 && pcmGapDamaged(from, gap)) ++r_.damagedAudioGaps;
+            u64 audioFrom = from, audioLen = gap;
+            if (p_.chunkAlign && pos < p_.end) trimAlignFiller(audioFrom, audioLen, pos);
+            if (audioFrom != from) pcmCarry_ = 0;  // the filler breaks the run of samples
+            if (audioLen >= 64 * 1024 && pcmGapDamaged(audioFrom, audioLen)) ++r_.damagedAudioGaps;
             // Uncompressed audio: the whole gap between frames is audio. It is cut into blocks of a whole number of samples.
-            const u64 total = gap + pcmCarry_;
+            const u64 total = audioLen + pcmCarry_;
             u64 usable = total - total % pcmUnit_;
-            u64 off = from - pcmCarry_;
+            u64 off = audioFrom - pcmCarry_;
             pcmCarry_ = total % pcmUnit_;
             pcmGapEnd_ = pos;
             while (usable > 0) {
@@ -1089,7 +1338,15 @@ ScanResult Scanner::run() {
                 r_.lastEnd = from + gap;
             }
         } else if (audioKind_ == AudioKind::Opaque) {
-            r_.recognizedBytes += gap;
+            // Audio that cannot be read: the gap between frames is taken for it, unless the gap holds wiped data.
+            // Then a frame was lost there, and the frames after it up to a keyframe may refer to it.
+            if (pos < p_.end && gap >= 16 * 1024 && zeroRunIn(from, gap, 16 * 1024)) {
+                r_.skippedBytes += gap;
+                ++r_.resyncs;
+                if (r_.gaps.size() < 16) r_.gaps.emplace_back(from, gap);
+            } else {
+                r_.recognizedBytes += gap;
+            }
         } else if (pos >= p_.end) {
             r_.tailBytes += gap;  // no more frames: this is an unfinished end, not damage in the middle
         } else if (r_.video.empty() && r_.audio.empty() && gap < 4096) {

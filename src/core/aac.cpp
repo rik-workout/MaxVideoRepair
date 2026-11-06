@@ -272,7 +272,15 @@ bool parseAudioSpecificConfig(const u8* p, size_t n, AacConfig& out) {
     out.srIndex = sf;
     out.sampleRate = kRates[sf];
     out.channels = ch;
-    return !br.fail;
+    // GASpecificConfig of Main, LC and LTP starts with frameLengthFlag: 960 samples per frame instead of 1024.
+    // A config cut right after the channels is still valid, so a missing flag only means the usual length.
+    const bool ok = !br.fail;
+    out.frameSamples = 1024;
+    if (ok && (aot == 1 || aot == 2 || aot == 4)) {
+        const u32 flag = br.bit();
+        if (!br.fail && flag) out.frameSamples = 960;
+    }
+    return ok;
 }
 
 size_t aacFrameLength(const u8* p, size_t avail, const AacConfig& cfg) {

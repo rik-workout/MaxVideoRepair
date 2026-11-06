@@ -24,6 +24,7 @@ void printMovie(const MovieInfo& m) {
         if (t.isVideo) {
             printf("  video %s %dx%d, frames %u, %.1f s, rate %s, B-frames %s\n", t.fourcc.c_str(), t.video.width, t.video.height,
                    t.sampleCount, t.seconds(), t.cfr() ? "constant" : "variable", t.hasCtts ? "yes" : "no");
+            if (t.steadyFps > 0 || t.interleaveFps > 0) printf("    steady %.3f fps, by the sound %.3f fps\n", t.steadyFps, t.interleaveFps);
         } else {
             printf("  audio %s %d Hz, %d ch, frames %u\n", t.fourcc.c_str(), t.audioRate, t.audioChannels, t.sampleCount);
         }
@@ -141,6 +142,7 @@ int wmain(int argc, wchar_t** argv) {
         ScanParams sp;
         sp.video = rv;
         sp.audio = ref.audioTrack();
+        setSampleTraits(sp, ref);
         sp.start = argc > 4 ? m.mediaStart + _wcstoui64(argv[4], nullptr, 10) : m.mediaStart;
         sp.end = m.mediaEnd ? m.mediaEnd : m.fileSize;
         sp.maxFrames = argc > 5 ? u32(_wtoi(argv[5])) : 0;

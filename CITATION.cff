@@ -8,5 +8,5 @@ authors:
     website: https://github.com/rik-workout
 repository-code: https://github.com/rik-workout/MaxVideoRepair
 license: MIT
-version: 1.0.0
+version: 1.1.0
 abstract: A free Windows program that batch-repairs MP4 and MOV videos with a missing index, using a healthy sample from the same recorder.

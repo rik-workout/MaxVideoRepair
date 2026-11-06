@@ -1,6 +1,9 @@
 #include "mp4.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <map>
 #include <regex>
 
 namespace mr {
@@ -242,7 +245,10 @@ void parseStsdEntry(const Box& stsd, TrackInfo& t) {
                 size_t body = std::min<size_t>(boxLen >= 8 ? boxLen - 8 : left, left);
                 const u8* asc = nullptr;
                 size_t ascLen = 0;
-                if (findAsc(es + 4, body, asc, ascLen) && parseAudioSpecificConfig(asc, ascLen, t.aac)) {
+                // Only Main, LC and LTP frames (HE-AAC has an LC base) are read. Low-delay kinds (AAC-LD, AAC-ELD of some phones)
+                // and USAC have another syntax: read as LC, they turn into false frames and lost data.
+                if (findAsc(es + 4, body, asc, ascLen) && parseAudioSpecificConfig(asc, ascLen, t.aac) &&
+                    (t.aac.objectType == 1 || t.aac.objectType == 2 || t.aac.objectType == 4)) {
                     t.audioKind = AudioKind::Aac;
                     if (t.aac.sampleRate > 0) t.audioRate = t.aac.sampleRate;
                     if (t.aac.channels > 0) t.audioChannels = t.aac.channels;
@@ -334,6 +340,78 @@ bool parseTrak(const Box& trak, TrackInfo& t) {
     if (findBox(stbl.body, stbl.size, fcc("stts"), stts) && stts.size >= 8) {
         t.sttsEntries = rd32(stts.body + 4);
         if (t.sttsEntries >= 1 && stts.size >= 16) t.firstDelta = rd32(stts.body + 12);
+        std::map<u32, u64> byDelta;
+        u64 total = 0;
+        double ticks = 0;
+        const u64 entries = std::min<u64>(t.sttsEntries, (stts.size - 8) / 8);
+        for (u64 i = 0; i < entries; ++i) {
+            const u32 count = rd32(stts.body + 8 + i * 8);
+            const u32 delta = rd32(stts.body + 12 + i * 8);
+            byDelta[delta] += count;
+            total += count;
+            ticks += double(count) * delta;
+        }
+        u64 most = 0;
+        for (const auto& d : byDelta) {
+            if (d.second > most) {
+                most = d.second;
+                t.mainDelta = d.first;
+            }
+        }
+        if (total) {
+            t.mainDeltaShare = double(most) / double(total);
+            t.meanDelta = ticks / double(total);
+        }
+        // The rate second by second. Nearly every second must agree with the median one: a phone that slows down in the dark
+        // changes its rate by a fifth or more, while the jitter of clock stamps stays within a few hundredths.
+        if (t.isVideo && t.timescale && t.meanDelta > 0 && total <= 4u * 1024 * 1024) {
+            std::vector<u32> durs;
+            durs.reserve(size_t(total));
+            for (u64 i = 0; i < entries; ++i) durs.insert(durs.end(), rd32(stts.body + 8 + i * 8), rd32(stts.body + 12 + i * 8));
+            const size_t per = std::max<size_t>(1, size_t(std::llround(double(t.timescale) / t.meanDelta)));
+            std::vector<std::pair<double, u64>> windows;  // rate and ticks of each second
+            for (size_t i = 0; i + per <= durs.size(); i += per) {
+                u64 sum = 0;
+                for (size_t k = i; k < i + per; ++k) sum += durs[k];
+                if (sum) windows.emplace_back(double(per) * t.timescale / double(sum), sum);
+            }
+            // The first second is left out: phones often start faster (an iPhone 4 gives 30 frames, then 24 per second).
+            // When it differs, its intervals are kept: the same camera starts the same way.
+            if (windows.size() >= 6) {
+                std::vector<double> rates;
+                for (size_t w = 1; w < windows.size(); ++w) rates.push_back(windows[w].first);
+                std::nth_element(rates.begin(), rates.begin() + std::ptrdiff_t(rates.size() / 2), rates.end());
+                const double median = rates[rates.size() / 2];
+                size_t agree = 0;
+                u64 ticksIn = 0;
+                for (size_t w = 1; w < windows.size(); ++w) {
+                    if (std::fabs(windows[w].first - median) / median <= 0.03) {
+                        ++agree;
+                        ticksIn += windows[w].second;
+                    }
+                }
+                if (agree * 10 >= (windows.size() - 1) * 9 && ticksIn) {
+                    t.steadyFps = double(agree * per) * t.timescale / double(ticksIn);
+                    if (std::fabs(windows[0].first - t.steadyFps) / t.steadyFps > 0.03) t.startDeltas.assign(durs.begin(), durs.begin() + std::ptrdiff_t(per));
+                }
+            }
+        }
+    }
+    // AAC (Main, LC, LTP) and AC-3 frames hold a fixed number of samples. The table must agree with it on average,
+    // otherwise the track counts time in some other way and its own intervals are kept.
+    if (!t.isVideo && t.timescale && t.meanDelta > 0) {
+        u64 samples = 0, rate = 0;
+        if (t.audioKind == AudioKind::Aac && (t.aac.objectType == 1 || t.aac.objectType == 2 || t.aac.objectType == 4)) {
+            samples = u64(t.aac.frameSamples);
+            rate = u64(t.aac.sampleRate);
+        } else if (t.audioKind == AudioKind::Ac3 && t.audioRate > 0) {
+            samples = 1536;
+            rate = u64(t.audioRate);
+        }
+        if (samples && rate && samples * t.timescale % rate == 0) {
+            const double d = double(samples * t.timescale / rate);  // with SBR the track may count at twice the base rate: 2048
+            if (std::fabs(t.meanDelta - d) / d < 0.06) t.codecDelta = u32(d);
+        }
     }
     Box tmp;
     t.hasCtts = findBox(stbl.body, stbl.size, fcc("ctts"), tmp);
@@ -347,8 +425,13 @@ bool parseTrak(const Box& trak, TrackInfo& t) {
         if (t.fixedSampleSize) {
             t.totalBytes = u64(t.fixedSampleSize) * t.sampleCount;
             t.firstSampleSize = t.fixedSampleSize;
+            t.maxSampleSize = t.fixedSampleSize;
         } else if (stsz.size >= 12 + u64(t.sampleCount) * 4) {
-            for (u32 i = 0; i < t.sampleCount; ++i) t.totalBytes += rd32(stsz.body + 12 + size_t(i) * 4);
+            for (u32 i = 0; i < t.sampleCount; ++i) {
+                const u32 s = rd32(stsz.body + 12 + size_t(i) * 4);
+                t.totalBytes += s;
+                t.maxSampleSize = std::max(t.maxSampleSize, s);
+            }
             if (t.sampleCount) t.firstSampleSize = rd32(stsz.body + 12);
         }
         if (t.video.codec == VideoCodec::DnxHd) t.video.fixedFrameSize = t.firstSampleSize;
@@ -379,6 +462,38 @@ bool parseTrak(const Box& trak, TrackInfo& t) {
             lastChunk = rd32(co.body + 8 + size_t(n - 1) * 4);
             t.firstChunkOffset = rd32(co.body + 8);
             haveChunk = true;
+        }
+    }
+    if (haveChunk) {
+        // Recorders that write in 4 KB blocks (Blackmagic HyperDeck) start every chunk on such a border and fill the rest with zeros.
+        const bool wide = fcc("co64") == co.type;
+        const u32 chunks = rd32(co.body + 4);
+        bool aligned = chunks >= 8;
+        for (u32 c = 0; c < chunks && aligned; ++c) aligned = (wide ? rd64(co.body + 8 + size_t(c) * 8) : rd32(co.body + 8 + size_t(c) * 4)) % 4096 == 0;
+        t.chunksAligned4k = aligned;
+        // One entry for all chunks, or a second one only for the last chunk.
+        const u32 entries = stsc.size >= 8 ? rd32(stsc.body + 4) : 0;
+        if (entries == 1 && stsc.size >= 20) t.evenChunkSamples = rd32(stsc.body + 12);
+        if (entries == 2 && stsc.size >= 32 && rd32(stsc.body + 20) == chunks) t.evenChunkSamples = rd32(stsc.body + 12);
+    }
+    // Where every sample lies: to measure the rate of frames by the sound in the sample's own layout.
+    // Uncompressed audio counts single samples and gives no such clock, so it is skipped.
+    if (haveChunk && t.audioKind != AudioKind::Pcm && stsz.size >= 12 && stsc.size >= 8 && t.sampleCount <= 8u * 1024 * 1024 &&
+        (t.fixedSampleSize || stsz.size >= 12 + u64(t.sampleCount) * 4)) {
+        const bool wide = fcc("co64") == co.type;
+        const u32 chunks = rd32(co.body + 4);
+        const u32 entries = rd32(stsc.body + 4);
+        t.sampleOffsets.reserve(t.sampleCount);
+        u32 sample = 0, entry = 0;
+        for (u32 c = 0; c < chunks && sample < t.sampleCount; ++c) {
+            while (entry + 1 < entries && 8 + size_t(entry + 2) * 12 <= stsc.size && rd32(stsc.body + 8 + size_t(entry + 1) * 12) <= c + 1) ++entry;
+            if (8 + size_t(entry + 1) * 12 > stsc.size) break;
+            const u32 count = rd32(stsc.body + 8 + size_t(entry) * 12 + 4);
+            u64 off = wide ? rd64(co.body + 8 + size_t(c) * 8) : rd32(co.body + 8 + size_t(c) * 4);
+            for (u32 i = 0; i < count && sample < t.sampleCount; ++i, ++sample) {
+                t.sampleOffsets.push_back(off);
+                off += t.fixedSampleSize ? t.fixedSampleSize : rd32(stsz.body + 12 + size_t(sample) * 4);
+            }
         }
     }
     if (haveChunk && t.sampleCount && stsz.size >= 12) {
@@ -436,9 +551,65 @@ void parseMoov(const Bytes& moov, MovieInfo& m) {
         } else if (b.type == fcc("trak")) {
             TrackInfo t;
             if (parseTrak(b, t)) m.tracks.push_back(std::move(t));
+            Box mdia, hdlr;
+            if (findBox(b.body, b.size, fcc("mdia"), mdia) && findBox(mdia.body, mdia.size, fcc("hdlr"), hdlr) && hdlr.size >= 12 &&
+                rd32(hdlr.body + 8) == fcc("tmcd")) {
+                Box minf, stbl, stsz;
+                if (findBox(mdia.body, mdia.size, fcc("minf"), minf) && findBox(minf.body, minf.size, fcc("stbl"), stbl) &&
+                    findBox(stbl.body, stbl.size, fcc("stsz"), stsz) && stsz.size >= 12 && rd32(stsz.body + 4) == 4) {
+                    m.timecodeTrack = true;
+                }
+            }
+            if (findBox(b.body, b.size, fcc("mdia"), mdia) && findBox(mdia.body, mdia.size, fcc("hdlr"), hdlr) && hdlr.size >= 12 &&
+                rd32(hdlr.body + 8) == fcc("meta")) {
+                m.hasTimedMetadata = true;
+                Box minf, stbl, stsd, stsz, stsc, co;
+                if (findBox(mdia.body, mdia.size, fcc("minf"), minf) && findBox(minf.body, minf.size, fcc("stbl"), stbl)) {
+                    if (findBox(stbl.body, stbl.size, fcc("stsd"), stsd) && stsd.size >= 16) {
+                        const u32 format = rd32(stsd.body + 12);
+                        if (format == fcc("fdsc")) m.goproHeaders = true;
+                        if (format == fcc("djmd") || format == fcc("dbgi")) m.protobufMeta = true;
+                    }
+                    // Equal blocks: their size, how many the first chunk holds and where the first chunks are, to read their starts later.
+                    if (!m.metaBlockSize && findBox(stbl.body, stbl.size, fcc("stsz"), stsz) && stsz.size >= 12 && findBox(stbl.body, stbl.size, fcc("stsc"), stsc) &&
+                        stsc.size >= 20 && rd32(stsc.body + 4) >= 1) {
+                        const u32 fixed = rd32(stsz.body + 4);
+                        const bool co64 = findBox(stbl.body, stbl.size, fcc("co64"), co);
+                        if ((co64 || findBox(stbl.body, stbl.size, fcc("stco"), co)) && co.size >= 8 && fixed >= 64 && fixed <= 64 * 1024) {
+                            const u32 n = std::min<u32>(rd32(co.body + 4), 4);
+                            for (u32 i = 0; i < n && 8 + u64(i + 1) * (co64 ? 8 : 4) <= co.size; ++i) {
+                                m.metaChunkOffsets.push_back(co64 ? rd64(co.body + 8 + size_t(i) * 8) : rd32(co.body + 8 + size_t(i) * 4));
+                            }
+                            m.metaBlockSize = fixed;
+                            m.metaFirstChunkSamples = rd32(stsc.body + 12);
+                        }
+                    }
+                }
+            }
         } else if (b.type == fcc("udta") || b.type == fcc("meta")) {
             if (m.writer.empty()) m.writer = findWriter(b.body, b.size);
         }
+    }
+    // The rate of frames by the sound in the sample's own layout, the same measure a broken file gets.
+    TrackInfo* v = nullptr;
+    TrackInfo* a = nullptr;
+    for (auto& t : m.tracks) {
+        if (t.isVideo && !v) v = &t;
+        if (!t.isVideo && !a) a = &t;
+    }
+    const bool clock = a && (a->audioKind == AudioKind::Aac || a->audioKind == AudioKind::Ac3 || a->audioKind == AudioKind::Eac3 ||
+                             a->audioKind == AudioKind::Opus || a->audioKind == AudioKind::Alac || a->audioKind == AudioKind::Flac);
+    if (v && clock && a->timescale && a->audioStep() && !v->sampleOffsets.empty() && !a->sampleOffsets.empty()) {
+        std::vector<u64> audio = a->sampleOffsets;
+        std::sort(audio.begin(), audio.end());
+        std::vector<u32> before;
+        before.reserve(v->sampleOffsets.size());
+        for (u64 off : v->sampleOffsets) before.push_back(u32(std::lower_bound(audio.begin(), audio.end(), off) - audio.begin()));
+        v->interleaveFps = interleaveRate(before, double(a->audioStep()) / a->timescale);
+    }
+    for (auto& t : m.tracks) {
+        t.sampleOffsets.clear();
+        t.sampleOffsets.shrink_to_fit();
     }
     m.moovParsed = true;
 }
@@ -633,6 +804,25 @@ u64 detectMediaStart(FileView& f, u64 mdatAtom, u32 size32) {
     return mdatAtom + 8;
 }
 
+double interleaveRate(const std::vector<u32>& audioBefore, double audioDur) {
+    const size_t n = audioBefore.size();
+    if (!n || audioDur <= 0) return 0;
+    std::vector<double> rates;
+    const u32 window = std::max<u32>(1, u32(5.0 / audioDur));
+    size_t start = 0;
+    while (start < n && audioBefore[start] == 0) ++start;
+    for (size_t i = start + 1; i < n; ++i) {
+        const u32 da = audioBefore[i] - audioBefore[start];
+        if (da >= window) {
+            rates.push_back(double(i - start) / (da * audioDur));
+            start = i;
+        }
+    }
+    if (rates.empty()) return 0;
+    std::nth_element(rates.begin(), rates.begin() + std::ptrdiff_t(rates.size() / 2), rates.end());
+    return rates[rates.size() / 2];
+}
+
 MovieInfo probeMovie(const fs::path& path) {
     MovieInfo m;
     m.path = path;
@@ -771,6 +961,35 @@ MovieInfo probeMovie(const fs::path& path) {
             }
         }
         t.opusSampleSpots.clear();
+    }
+
+    // The common start of the metadata blocks. It must hold enough non-zero bytes: quiet audio is zeros, and it must not pass for metadata.
+    if (m.metaBlockSize && !m.metaChunkOffsets.empty()) {
+        std::vector<u64> spots;
+        for (u64 c : m.metaChunkOffsets) {
+            for (u32 k = 0; k < std::min<u32>(std::max<u32>(m.metaFirstChunkSamples, 1), 8); ++k) spots.push_back(c + u64(k) * m.metaBlockSize);
+        }
+        Bytes prefix;
+        bool first = true;
+        for (u64 spot : spots) {
+            const u8* d = f.at(spot, 32, &got);
+            if (!d || got < 32) {
+                prefix.clear();
+                break;
+            }
+            if (first) {
+                prefix.assign(d, d + 32);
+                first = false;
+            } else {
+                size_t same = 0;
+                while (same < prefix.size() && prefix[same] == d[same]) ++same;
+                prefix.resize(same);
+            }
+        }
+        size_t nonZero = 0;
+        for (u8 b : prefix) nonZero += b != 0;
+        if (spots.size() >= 2 && prefix.size() >= 8 && nonZero >= 4) m.metaPrefix = std::move(prefix);
+        else m.metaBlockSize = 0;
     }
 
     // The verdict

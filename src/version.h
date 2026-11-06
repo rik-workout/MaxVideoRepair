@@ -3,9 +3,9 @@
 #pragma once
 
 #define MR_VERSION_MAJOR 1
-#define MR_VERSION_MINOR 0
+#define MR_VERSION_MINOR 1
 #define MR_VERSION_PATCH 0
-#define MR_VERSION_STRING "1.0.0"
+#define MR_VERSION_STRING "1.1.0"
 
 #define MR_AUTHOR "Golubev-Tepliashin Maksim"
 #define MR_COPYRIGHT "Copyright (c) 2026 Golubev-Tepliashin Maksim"

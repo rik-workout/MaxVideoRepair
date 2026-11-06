@@ -132,6 +132,7 @@ WindowTrial runWindow(FileView& f, const MovieInfo& broken, const MovieInfo& ref
     ScanParams sp;
     sp.video = &rv;
     sp.audio = ra;
+    setSampleTraits(sp, ref);
     sp.start = start;
     sp.end = end;
     sp.maxFrames = needKey ? kTrialFrames * 8 : kTrialFrames;
@@ -299,6 +300,22 @@ void repairOtherContainer(const MovieInfo& broken, const RepairOptions& opt, con
         fs::remove(part, ec);
         if (err.empty()) err = attempt;
         if (ctl.cancelled()) break;
+    }
+    // Camcorders (AVCHD with LPCM) write Blu-ray PCM, which neither MP4 nor MKV accepts. Its samples are written as plain PCM
+    // of the same depth: only the byte order changes, nothing is lost.
+    if (!done && !ctl.cancelled()) {
+        if (const char* pcm = plainPcmFor(opt.ffmpeg, broken.path, &ctl)) {
+            out = reserveOutput(dir, broken.path.stem().wstring(), L".mkv");
+            fs::path part = out;
+            part += L".part";
+            std::string attempt;
+            if (remuxCopy(opt.ffmpeg, broken.path, part, "matroska", &ctl, attempt, pcm)) {
+                fs::rename(part, out, ec);
+                done = !ec;
+                if (done) logLine(o, std::string("Blu-ray PCM audio written as ") + pcm);
+            }
+            if (!done) fs::remove(part, ec);
+        }
     }
     if (!done) {
         o.status = ctl.cancelled() ? RepairStatus::Cancelled : RepairStatus::Failed;
@@ -590,6 +607,7 @@ void repairFile(const MovieInfo& broken, const std::vector<MoviePtr>& refs, cons
         ScanParams sp;
         sp.video = rv;
         sp.audio = ra;
+        setSampleTraits(sp, ref);
         sp.start = broken.mediaStart;
         sp.end = broken.mediaEnd ? broken.mediaEnd : broken.fileSize;
         TaskControl scanCtl;
@@ -702,7 +720,11 @@ void repairFile(const MovieInfo& broken, const std::vector<MoviePtr>& refs, cons
             const std::string noAudio = tr(S::WarnVp9Audio);
             warn = warn.empty() ? noAudio : noAudio + ". " + warn;
         }
-        if (ra && ra->audioKind == AudioKind::Opaque && warn.empty()) warn = tr(S::WarnAudioOpaque);
+        // The lost sound must not be hidden behind a warning about damage.
+        if (ra && ra->audioKind == AudioKind::Opaque) {
+            const std::string opaque = tr(S::WarnAudioOpaque);
+            warn = warn.empty() ? opaque : opaque + ". " + warn;
+        }
         // Variable-size Opus packets have no boundaries, so they are matched by size.
         if (ra && ra->audioKind == AudioKind::Opus && !ra->fixedSampleSize && warn.empty()) warn = tr(S::WarnOpusApprox);
         finish(pick, out, br, cov, scan.skippedBytes, warn);

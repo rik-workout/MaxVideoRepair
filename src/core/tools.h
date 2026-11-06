@@ -37,7 +37,12 @@ DecodeReport decodeCheck(const fs::path& ffmpeg, const fs::path& file, double st
 
 // Remuxing without re-encoding (for MKV/TS/FLV, whose data is self-contained).
 // format is the ffmpeg format name ("mp4", "matroska"). The result is written straight to out.
-bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, const char* format, const TaskControl* ctl, std::string& error);
+// pcmAudio, when given, is the plain PCM the audio is written as: Blu-ray and DVD PCM fits no container but its own.
+bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, const char* format, const TaskControl* ctl, std::string& error,
+               const char* pcmAudio = nullptr);
+
+// The plain PCM of the same depth for Blu-ray or DVD PCM audio in a file ("pcm_s16le", "pcm_s24le"), or nullptr if it has no such audio.
+const char* plainPcmFor(const fs::path& ffmpeg, const fs::path& in, const TaskControl* ctl);
 
 // A frame for the preview, as RGBA.
 bool grabThumbnail(const fs::path& ffmpeg, const fs::path& file, double atSec, int width, int height, Bytes& rgba);

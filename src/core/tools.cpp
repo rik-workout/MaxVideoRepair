@@ -151,7 +151,9 @@ DecodeReport decodeCheck(const fs::path& ffmpeg, const fs::path& file, double st
     rep.blocked = pr.blockedByWindows();
     if (!pr.started || pr.cancelled) return rep;
     // ffmpeg itself crashed or could not load: that says nothing about the file, so it counts as "not checked".
-    if (u32(pr.exitCode) >= 0xC0000000u) return rep;
+    // Windows reports this with codes 0xC0000000 and up. ffmpeg's own errors are negative too (-22 reads as 0xFFFFFFEA), but those do describe the file.
+    const u32 exitCode = u32(pr.exitCode);
+    if (exitCode >= 0xC0000000u && exitCode < 0xD0000000u) return rep;
     rep.ran = true;
 
     std::istringstream in(pr.output);
@@ -194,7 +196,8 @@ DecodeReport decodeCheck(const fs::path& ffmpeg, const fs::path& file, double st
     return rep;
 }
 
-bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, const char* format, const TaskControl* ctl, std::string& error) {
+bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, const char* format, const TaskControl* ctl, std::string& error,
+               const char* pcmAudio) {
     if (ffmpeg.empty()) {
         error = tr(S::ErrFfmpegMissing);
         return false;
@@ -202,7 +205,13 @@ bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, 
     const std::string fmt(format);
     std::wostringstream c;
     c << quoted(ffmpeg) << L" -hide_banner -nostdin -v error -y -err_detect ignore_err -fflags +genpts+discardcorrupt -i "
-      << quoted(in) << L" -map 0:v? -map 0:a? -c copy ";
+      << quoted(in) << L" -map 0:v? -map 0:a? ";
+    if (pcmAudio) {
+        const std::string codec(pcmAudio);
+        c << L"-c:v copy -c:a " << std::wstring(codec.begin(), codec.end()) << L' ';
+    } else {
+        c << L"-c copy ";
+    }
     if (fmt == "mp4") c << L"-movflags +faststart ";
     c << L"-f " << std::wstring(fmt.begin(), fmt.end()) << L' ' << quoted(out);
     ProcessResult pr = runProcess(c.str(), ctl);
@@ -220,6 +229,20 @@ bool remuxCopy(const fs::path& ffmpeg, const fs::path& in, const fs::path& out, 
         return false;
     }
     return true;
+}
+
+const char* plainPcmFor(const fs::path& ffmpeg, const fs::path& in, const TaskControl* ctl) {
+    if (ffmpeg.empty()) return nullptr;
+    // Without an output ffmpeg only describes the streams, one line each: "Audio: pcm_bluray, 48000 Hz, stereo, s32 (24 bit), ...".
+    std::wostringstream c;
+    c << quoted(ffmpeg) << L" -hide_banner -nostdin -i " << quoted(in);
+    ProcessResult pr = runProcess(c.str(), ctl, 256 * 1024);
+    if (!pr.started) return nullptr;
+    size_t at = pr.output.find("Audio: pcm_bluray");
+    if (at == std::string::npos) at = pr.output.find("Audio: pcm_dvd");
+    if (at == std::string::npos) return nullptr;
+    const std::string line = pr.output.substr(at, pr.output.find('\n', at) - at);
+    return line.find(", s16") != std::string::npos ? "pcm_s16le" : "pcm_s24le";
 }
 
 bool grabThumbnail(const fs::path& ffmpeg, const fs::path& file, double atSec, int width, int height, Bytes& rgba) {

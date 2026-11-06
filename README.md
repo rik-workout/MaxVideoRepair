@@ -63,16 +63,24 @@ While it works, the computer does not go to sleep. Gaps in the audio of constant
 
 | | Formats | How it was tested |
 |---|---|---|
-| Video | H.264 | Real recordings: Camo Studio, OBS, Media Foundation, phones |
-| Video | H.265 (8 and 10 bit, with B-frames), ProRes, DNxHD, DNxHR, Motion JPEG, AV1, VP9 | Recordings made with NVENC, Kvazaar, SVT-AV1, libaom, libvpx and FFmpeg's own encoders |
+| Video | H.264 | Real recordings: Camo Studio, OBS, Media Foundation; camera originals from GoPro, DJI, Canon, Sony, Blackmagic, iPhone, Samsung and Android phones |
+| Video | H.265 (8 and 10 bit, with B-frames), ProRes, DNxHD, DNxHR, Motion JPEG, AV1, VP9 | Recordings made with NVENC, Kvazaar, SVT-AV1, libaom, libvpx and FFmpeg's own encoders; H.265 from iPhones, DJI Air 3S, Xiaomi and dashcams |
 | Audio | AAC, PCM, AC-3, E-AC-3, ALAC, FLAC | The same recordings |
 | Audio | Opus | The same, but packets of varying size have no length, so splitting them is approximate: about 1–2% of the boundaries are off, and short clicks are possible. The program warns about this |
 
 Each combination was repaired after being cut and after being damaged in the middle, and compared with the original frame by frame. There are 49 such combinations in [`tests/codec_matrix.py`](tests/codec_matrix.py).
 
-Recordings from real cameras (GoPro, DJI, Sony, Canon, iPhone in H.265 or ProRes) have not been tested yet. Their formats match the tested ones, but devices can have quirks. [Tell us how it went](https://github.com/rik-workout/MaxVideoRepair/issues/new/choose): reports like this are a great help.
+### Tested on real files
 
-**MKV, WebM, TS, M2TS, MTS (AVCHD), FLV and AVI** are repaired by remuxing and need no sample, as long as FFmpeg can read the codec. Put them into the left list: the file layout does not show whether such a file is broken. The result is an MP4, or an MKV if the stream does not fit into MP4.
+In November 2026 the program was run on 70 files that other people published: camera originals from the [FFmpeg sample archive](https://samples.ffmpeg.org/) and the [Internet Archive](https://archive.org/), and broken recordings attached to bug reports of [untrunc](https://github.com/anthwlock/untrunc), the best-known free tool of this kind. They come from GoPro (2011, 2013, HERO4), DJI drones (2014 to the Air 3S of 2025), Canon EOS 5D and 6D, IXUS and VIXIA, Sony a7S (XAVC S) and XDCAM, Blackmagic HyperDeck, Panasonic, iPhone 4, Samsung Galaxy Note 3, Xiaomi and other Android phones, dashcams, AVCHD camcorders and old 3GP phones.
+
+- **Healthy recordings, cut and damaged in the middle**, then repaired and compared with the original packet by packet: Max Video Repair restored **45 of 90** cases completely, untrunc 25 (33 with the best of its options) on the same copies. Leaving out the formats that neither program supports (see Limitations) and the deliberately wrong samples, it is 45 of 64 against 21 (29). In 19 cases only Max Video Repair restored the recording, in 7 only untrunc.
+- **Recordings that really broke** (a lost index, a file recovered by PhotoRec, a recording with wiped areas, a 2.5 GB DJI file) were repaired with the healthy file their owner attached: for example 540 frames against untrunc's 69 on an Android phone, 210 against 1 on a Canon camcorder, all 8940 frames of the DJI file without a single decoding error.
+- **AVCHD camcorders** come back by remuxing with nearly all frames byte-exact.
+
+The check found device quirks that the program did not know, and they are handled now: the headers GoPro writes before every frame, the service data of Sony, DJI and GoPro between frames, Canon's time codes and repair blocks, the 4 KB blocks of the HyperDeck, LPCM sound in AVCHD, and phones that stamp frames and sound by their own clock. Every file with its link, checksum and result is listed in [tests/public_files.md](tests/public_files.md). If your camera behaves differently, [tell us how it went](https://github.com/rik-workout/MaxVideoRepair/issues/new/choose): reports like this are a great help.
+
+**MKV, WebM, TS, M2TS, MTS (AVCHD), FLV and AVI** are repaired by remuxing and need no sample, as long as FFmpeg can read the codec. Put them into the left list: the file layout does not show whether such a file is broken. The result is an MP4, or an MKV if the stream does not fit into MP4. LPCM sound of camcorders (Canon C100 and others) fits neither, so it is written into MKV as plain PCM of the same depth, without any loss.
 
 ### Limitations
 
@@ -81,6 +89,11 @@ Recordings from real cameras (GoPro, DJI, Sony, Canon, iPhone in H.265 or ProRes
 - Frames from the point of damage up to the next keyframe cannot be recovered. H.264 shows them distorted, while H.265 and AV1 usually skip them.
 - Uncompressed audio has no headers, so damage in the middle of such a recording may leave a short burst of noise.
 - Camera RAW formats (BRAW, R3D, Canon RAW) are not supported.
+- Formats of old phones are not supported in MP4, MOV and 3GP: H.263 and MPEG-4 Part 2 video, AMR and QCELP sound. Neither are MPEG-2 (XDCAM), AVC-Intra and Cinepak. The program says that no sample fits.
+- AAC-ELD and AAC-LD sound (some Xiaomi phones) and MP3 inside MP4 cannot be recovered: only the picture is, and the program says so. Recordings without a picture (voice recorders) are not repaired.
+- The sample must come from the same camera model with the same settings: a GoPro HERO4 recording is not repaired with a sample from an older GoPro, a Canon 5D one not with a sample from a 6D. With uncompressed sound the frame rate is taken from the sample, so it must be the same.
+- After damage in the middle of a short recording with uncompressed sound (Canon EOS, Sony a7S) the program may refuse: its trial decoding falls on the damage. A recording that was only cut is repaired.
+- Security recorders such as Hikvision write their own format, not MP4, and are not supported. 3D AVCHD (Sony NX3D) cannot be remuxed.
 - Paths longer than 260 characters work only if [long paths are turned on](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation) in Windows.
 - Video data that was never written or was overwritten cannot be recovered by any program.
 

@@ -10,6 +10,7 @@ struct AacConfig {
     int srIndex = 4;     // sample rate index of the base layer (4 = 44100, 3 = 48000)
     int sampleRate = 44100;
     int channels = 2;    // 0 = defined inside the stream
+    int frameSamples = 1024;  // 960 when the settings say so (frameLengthFlag)
 };
 
 // Parses the AudioSpecificConfig from esds.
